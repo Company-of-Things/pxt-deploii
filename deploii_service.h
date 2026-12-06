@@ -57,10 +57,11 @@ class DeploiiService : public MicroBitBLEService
     int send(const uint8_t *data, size_t size);
 
     /*
-     * The last value Deploii wrote to the receive characteristic.
+     * Set the function called with the receive characteristic's value every time Deploii
+     * writes to it. Same as DeploiiHandler::setDataCallback() in the Arduino library.
+     * The callback runs in a fiber, never in interrupt context.
      */
-    const uint8_t *receivedData() const { return receiveBuffer; }
-    uint16_t receivedLength() const { return receiveLength; }
+    void setDataCallback(void (*cb)(const uint8_t *data, size_t size)) { dataCallback = cb; }
 
     uint16_t uuid() const { return serviceUUID; }
     bool isReady() const { return ready; }
@@ -72,6 +73,9 @@ class DeploiiService : public MicroBitBLEService
     // MicroBitBLEService interface
     int characteristicCount() override { return IDX_COUNT; }
     MicroBitBLEChar *characteristicPtr(int idx) override { return &chars[idx]; }
+
+    // Handles BLE long writes (queued writes), then defers to MicroBitBLEService
+    bool onBleEvent(const microbit_ble_evt_t *p_ble_evt) override;
 
   protected:
     void onDataWritten(const microbit_ble_evt_write_t *params) override;
@@ -89,7 +93,16 @@ class DeploiiService : public MicroBitBLEService
     // Characteristic values live here (CODAL stores values in application memory)
     uint8_t sendBuffer[DEPLOII_BLE_BUFFER_MAX_SIZE];
     uint8_t receiveBuffer[DEPLOII_BLE_BUFFER_MAX_SIZE];
-    uint16_t receiveLength;
+
+    // Receive path, mirrors the Arduino handler:
+    //   write (interrupt) -> characteristicWritten() -> event
+    //   -> receiveCharacteristicWrittenCallback() (fiber) -> dataCallback(value, length)
+    void (*dataCallback)(const uint8_t *data, size_t size);
+    volatile bool writePending; // an event is already on its way for the latest write
+
+    void characteristicWritten();
+    void receiveCharacteristicWrittenCallback(MicroBitEvent);
+    void onExecuteWrite();
 
     uint16_t serviceUUID;
     bool serviceAdded;

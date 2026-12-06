@@ -13,12 +13,20 @@ static uint8_t advData[BLE_GAP_ADV_SET_DATA_SIZE_MAX];
 static uint8_t scanRspData[BLE_GAP_ADV_SET_DATA_SIZE_MAX];
 static ble_uuid_t advUuid;
 
+// Memory the SoftDevice stores prepared writes in during a long write
+static uint8_t queuedWriteMem[DEPLOII_QUEUED_WRITE_MEM_SIZE];
+static ble_user_mem_block_t queuedWriteBlock = {queuedWriteMem, sizeof(queuedWriteMem)};
+
 DeploiiService::DeploiiService()
-    : receiveLength(0), serviceUUID(0), serviceAdded(false), ready(false), advertising(false),
-      nrfError(0)
+    : dataCallback(NULL), writePending(false),
+      serviceUUID(0), serviceAdded(false), ready(false), advertising(false), nrfError(0)
 {
     memset(sendBuffer, 0, sizeof(sendBuffer));
     memset(receiveBuffer, 0, sizeof(receiveBuffer));
+
+    // Runs receiveCharacteristicWrittenCallback() in a fiber after each write (see characteristicWritten())
+    uBit.messageBus.listen(DEPLOII_ID, DEPLOII_EVT_DATA_RECEIVED, this,
+                           &DeploiiService::receiveCharacteristicWrittenCallback);
 }
 
 int DeploiiService::begin(uint16_t uuid)
@@ -203,16 +211,130 @@ int DeploiiService::send(const uint8_t *data, size_t size)
     return DEPLOII_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Receiving (Deploii -> micro:bit)
+//
+// Same flow as the Arduino handler: a write to the receive characteristic calls the data
+// callback with the characteristic's value (ArduinoBLE: setEventHandler(BLEWritten, ...) then
+// _dataCallback(characteristic.value(), characteristic.valueLength())).
+//
+// The one difference: CODAL delivers BLE events in interrupt context, where nothing can be
+// allocated and no TypeScript can run. So the write only raises an event, and the callback
+// runs from the message bus in a fiber. ArduinoBLE gets the same effect by handling writes
+// inside BLE.poll(), called from loop().
+//
+// Like the Arduino, the callback reads the *current* value: if Deploii writes twice before
+// the callback runs, only the latest value is delivered.
+// ---------------------------------------------------------------------------
+
 void DeploiiService::onDataWritten(const microbit_ble_evt_write_t *params)
 {
-    if (params->handle != valueHandle(IDX_RECEIVE))
+    // Interrupt context. A plain write holds the whole message (no header byte, like on the
+    // Arduino). Long writes arrive as BLE_GATTS_OP_EXEC_WRITE_REQ_NOW, see onBleEvent().
+    if (params->handle == valueHandle(IDX_RECEIVE) &&
+        (params->op == BLE_GATTS_OP_WRITE_REQ || params->op == BLE_GATTS_OP_WRITE_CMD))
+        characteristicWritten();
+}
+
+void DeploiiService::characteristicWritten()
+{
+    // Interrupt context: one event per batch of writes, the callback reads the latest value
+    if (writePending)
         return;
-
-    // The SoftDevice has already written the value into receiveBuffer
-    receiveLength = params->len < sizeof(receiveBuffer) ? params->len : sizeof(receiveBuffer);
-
-    DEPLOII_LOG("[deploii] received %d bytes\r\n", (int)receiveLength);
+    writePending = true;
     MicroBitEvent(DEPLOII_ID, DEPLOII_EVT_DATA_RECEIVED);
+}
+
+void DeploiiService::receiveCharacteristicWrittenCallback(MicroBitEvent)
+{
+    // Fiber context. Clear the flag first, so a write that lands while we read raises a new event.
+    writePending = false;
+
+    // characteristic.value() / valueLength(): the SoftDevice keeps the value's length
+    uint8_t value[DEPLOII_BLE_BUFFER_MAX_SIZE];
+    ble_gatts_value_t v;
+    memset(&v, 0, sizeof(v));
+    v.len = sizeof(value);
+    v.offset = 0;
+    v.p_value = value;
+
+    uint32_t err = sd_ble_gatts_value_get(BLE_CONN_HANDLE_INVALID, valueHandle(IDX_RECEIVE), &v);
+    if (err != NRF_SUCCESS)
+    {
+        nrfError = err;
+        return;
+    }
+
+    size_t length = v.len < sizeof(value) ? v.len : sizeof(value);
+    DEPLOII_LOG("[deploii] received %d bytes\r\n", (int)length);
+
+    if (dataCallback != NULL && length > 0)
+        dataCallback(value, length);
+}
+
+// ---------------------------------------------------------------------------
+// BLE long writes
+//
+// A write longer than one ATT packet (20 bytes at the default MTU) is sent by the browser as
+// several ATT Prepare Write requests followed by an Execute Write: this is part of the Bluetooth
+// spec. ArduinoBLE handles it inside its ATT layer, so the Arduino library never sees it.
+// On the nRF52 SoftDevice the application must lend the memory the prepared writes are
+// collected in (Nordic calls these "queued writes"), and CODAL doesn't do this, so we do.
+// ---------------------------------------------------------------------------
+
+bool DeploiiService::onBleEvent(const microbit_ble_evt_t *p_ble_evt)
+{
+    switch (p_ble_evt->header.evt_id)
+    {
+    case BLE_EVT_USER_MEM_REQUEST:
+        // The peer started a long write: lend the SoftDevice memory for the prepared writes.
+        // Without a reply the write stalls. No other CODAL service answers this event.
+        if (p_ble_evt->evt.common_evt.params.user_mem_request.type == BLE_USER_MEM_TYPE_GATTS_QUEUED_WRITES)
+        {
+            memset(queuedWriteMem, 0, sizeof(queuedWriteMem));
+            uint32_t err = sd_ble_user_mem_reply(p_ble_evt->evt.common_evt.conn_handle, &queuedWriteBlock);
+            if (err != NRF_SUCCESS)
+                nrfError = err;
+        }
+        break;
+
+    case BLE_GATTS_EVT_WRITE:
+        if (p_ble_evt->evt.gatts_evt.params.write.op == BLE_GATTS_OP_EXEC_WRITE_REQ_NOW)
+            onExecuteWrite();
+        break;
+
+    default:
+        break;
+    }
+
+    return MicroBitBLEService::onBleEvent(p_ble_evt);
+}
+
+void DeploiiService::onExecuteWrite()
+{
+    // Interrupt context. The SoftDevice has applied the prepared writes to the attribute table
+    // (so to receiveBuffer). Check the queued-write memory to see whether our characteristic was
+    // written. Its layout is a list of [handle:2][offset:2][length:2][data:length]
+    // (little-endian), ended by handle 0.
+    uint16_t ours = valueHandle(IDX_RECEIVE);
+    size_t i = 0;
+
+    while (i + 6 <= sizeof(queuedWriteMem))
+    {
+        uint16_t handle = queuedWriteMem[i] | (queuedWriteMem[i + 1] << 8);
+        if (handle == BLE_GATT_HANDLE_INVALID)
+            return; // end of list, ours wasn't written
+        if (handle == ours)
+        {
+            characteristicWritten();
+            return;
+        }
+        uint16_t length = queuedWriteMem[i + 4] | (queuedWriteMem[i + 5] << 8);
+        i += 6 + length;
+    }
+
+    // Ran off the end of the memory without a terminator: can't tell, so assume it was ours
+    characteristicWritten();
 }
 
 #endif // DEPLOII_HAS_BLE
