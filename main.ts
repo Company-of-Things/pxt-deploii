@@ -50,10 +50,15 @@ namespace deploii {
         return 0;
     }
 
+    // Simulator only: the handler passed to receive()
+    let simReceiveHandler: (moduleId: string, data: string) => void = undefined;
+
     /**
      * Run code when Deploii sends data to this board.
      * Same as the Arduino library's receive(): only messages of type "module_data" are
-     * passed on, as (moduleId, data). Calling it again replaces the previous handler.
+     * passed on, as (moduleId, data), and data is text. Numbers and other values are
+     * converted to text; use "parse to number" to get a number back.
+     * Calling it again replaces the previous handler.
      * @param handler code to run, with the module ID and the data
      */
     //% blockId=deploii_on_receive
@@ -61,9 +66,16 @@ namespace deploii {
     //% draggableParameters="reporter"
     //% shim=deploii::receive
     //% weight=80
-    export function receive(handler: (moduleId: string, data: any) => void): void {
-        // Simulator only: nothing is ever received.
+    export function receive(handler: (moduleId: string, data: string) => void): void {
+        // Simulator only: nothing is ever received, the handler is just stored.
         // On hardware deploii.cpp decodes each message and calls the handler.
+        //
+        // Two MakeCode rules apply here:
+        // - The body must not be empty. A shim with an empty body gets no simulator fallback,
+        //   and the simulator crashes looking for a native deploii.receive.
+        // - Draggable block parameters can't be `any`: MakeCode's toolbox crashes rendering them.
+        //   That's why data is a string (as in the Arduino library).
+        simReceiveHandler = handler;
     }
 
     /**

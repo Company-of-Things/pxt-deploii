@@ -1,6 +1,6 @@
 {
     "name": "deploii",
-    "version": "0.0.2",
+    "version": "0.0.3",
     "description": "Connect your micro:bit to Deploii (deploii.no) over Bluetooth",
     "license": "MIT",
     "dependencies": {

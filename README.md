@@ -121,8 +121,11 @@ Differences, all due to the platform:
 - **Long writes.** Writes longer than 20 bytes arrive as BLE long writes (ATT Prepare Write / Execute
   Write). ArduinoBLE handles these internally. The nRF52 SoftDevice needs the application to lend it
   memory for them (`BLE_EVT_USER_MEM_REQUEST`), which CODAL doesn't do, so `DeploiiService` does it.
-- **Any data type.** The Arduino decodes every field as a string. Here `data` can be text, a number, a
-  boolean, `null`, a list or a Buffer; a nested map becomes a list `[key, value, key, value, ...]`.
+- **Data is text, but any type is accepted.** The Arduino passes `data` as a `String` and fails on
+  anything else. Here any MessagePack value is decoded and then converted to text before your handler
+  runs: numbers become `"42"` / `"1.5"`, booleans `"true"`, a missing value or nil `""`. Use
+  "parse to number" (`parseFloat`) to get a number back. `data` can't be typed `any`: MakeCode's toolbox
+  crashes on draggable block parameters of type `any`.
 
 Fields are taken by position, like the Arduino `msgStruct`: the first key/value pair is `moduleId`, then
 `data`, `cardId`, `type`, `protocol`. Key names aren't checked.

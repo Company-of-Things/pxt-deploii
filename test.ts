@@ -29,7 +29,7 @@ bluetooth.onBluetoothDisconnected(function () {
 deploii.receive(function (moduleId, data) {
     // Also print to the USB serial port, view with `make monitor`
     serial.writeLine("received from " + moduleId + ": " + data)
-    basic.showString("" + data)
+    basic.showString(data)
 })
 
 let counter = 0

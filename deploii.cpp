@@ -12,6 +12,7 @@ namespace deploii {
 #if DEPLOII_HAS_BLE
 static DeploiiService *service = NULL;
 static void decodeDataCallback(const uint8_t *data, size_t size);
+static void fieldToString(RefCollection *msg, int index);
 #endif
 
 // The user's receive handler, like _receiveCallback in the Arduino library
@@ -159,10 +160,28 @@ static void decodeDataCallback(const uint8_t *data, size_t size) {
                         ((String)type)->getUTF8Size() == sizeof(moduleData) - 1 &&
                         memcmp(((String)type)->getUTF8Data(), moduleData, sizeof(moduleData) - 1) == 0;
 
-    if (isModuleData)
+    if (isModuleData) {
+        // The handler takes (moduleId: string, data: string), like the Arduino's
+        // (String ID, String data). Convert in place so msg keeps the new strings alive.
+        fieldToString(msg, DEPLOII_MSG_MODULE_ID);
+        fieldToString(msg, DEPLOII_MSG_DATA);
         runAction2(cb, msg->getAt(DEPLOII_MSG_MODULE_ID), msg->getAt(DEPLOII_MSG_DATA));
+    }
 
     unregisterGCObj(msg);
+}
+
+/*
+ * Replace a decoded field with its text form: strings stay as they are, a missing field
+ * or nil becomes "" (an empty Arduino String), anything else uses the same conversion as
+ * joining it to text in TypeScript (numbers -> "42" / "1.5", booleans -> "true").
+ */
+static void fieldToString(RefCollection *msg, int index) {
+    TValue v = msg->getAt(index);
+    if (valType(v) == ValType::String)
+        return;
+    String s = (v == TAG_UNDEFINED || v == TAG_NULL) ? mkString("", 0) : numops::toString(v);
+    Array_::setAt(msg, index, (TValue)s);
 }
 #endif
 
