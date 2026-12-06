@@ -26,25 +26,31 @@
 // Connection configuration tag used by MicroBitBLEManager (microbit_ble_CONN_CFG_TAG)
 #define DEPLOII_BLE_CONN_CFG_TAG 1
 
-// Message bus ID for events raised by the Deploii service
+// Message bus event raised when Deploii has written to the receive characteristic.
+// BLE events arrive in interrupt context; this event moves the work to a fiber
+// (the CODAL equivalent of ArduinoBLE handling the write inside BLE.poll()).
 #define DEPLOII_ID 9620
 #define DEPLOII_EVT_DATA_RECEIVED 1
 
-// Number of received messages buffered until the TypeScript handler has processed them.
-// Messages arriving while the queue is full are dropped.
-#ifndef DEPLOII_RX_QUEUE_SIZE
-#define DEPLOII_RX_QUEUE_SIZE 4
-#endif
-
-// Memory handed to the SoftDevice for BLE "long writes" (queued/prepared writes).
-// Needed because a write from Deploii (up to 128 bytes) is longer than one ATT packet
-// (20 bytes at the default MTU). Each 18-byte chunk takes 6 bytes of overhead.
+// Memory handed to the SoftDevice for BLE "long writes" (ATT Prepare Write / Execute Write,
+// which Nordic calls "queued writes"). Needed because a write from Deploii (up to 128 bytes)
+// is longer than one ATT packet (20 bytes at the default MTU). ArduinoBLE does this inside
+// its ATT layer; on the nRF52 SoftDevice the application has to supply the memory.
+// Each 18-byte chunk takes 6 bytes of overhead.
 #define DEPLOII_QUEUED_WRITE_MEM_SIZE 512
 
 // How deep nested lists/maps in received data are decoded (deeper levels become undefined)
 #define DEPLOII_DECODE_MAX_DEPTH 4
 
-// Fields of a decoded message, same order as the Arduino library's msgStruct
+// How deep lists can be nested in a sent value (deeper fails with DEPLOII_ERR_ENCODE).
+// Also stops a list that contains itself.
+#define DEPLOII_ENCODE_MAX_DEPTH 8
+
+// Largest encoded message send() accepts: 256 packets, each with one header byte
+#define DEPLOII_SEND_MAX_SIZE (0x100 * (DEPLOII_BLE_PACKET_SIZE - 1))
+
+// Fields of a received message, by position, same order as the Arduino library's msgStruct
+// (key names are not checked, like MSGPACK_DEFINE_MAP(key1, moduleId, key2, data, ...))
 #define DEPLOII_MSG_MODULE_ID 0
 #define DEPLOII_MSG_DATA      1
 #define DEPLOII_MSG_CARD_ID   2
@@ -76,5 +82,6 @@
 #define DEPLOII_ERR_NOT_CONNECTED      -9 // send() with no central connected / not subscribed
 #define DEPLOII_ERR_TOO_LARGE         -10 // send() payload needs more than 256 packets
 #define DEPLOII_ERR_SEND_FAILED       -11 // notification could not be queued
+#define DEPLOII_ERR_ENCODE            -12 // send() value has lists nested deeper than DEPLOII_ENCODE_MAX_DEPTH
 
 #endif // DEPLOII_CONFIG_H

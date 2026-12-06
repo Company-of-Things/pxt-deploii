@@ -57,15 +57,11 @@ class DeploiiService : public MicroBitBLEService
     int send(const uint8_t *data, size_t size);
 
     /*
-     * Take the oldest complete message Deploii wrote to the receive characteristic.
-     * dst must hold DEPLOII_BLE_BUFFER_MAX_SIZE bytes.
-     * Returns false if no message is waiting.
-     * An event (DEPLOII_ID, DEPLOII_EVT_DATA_RECEIVED) is raised for every queued message.
+     * Set the function called with the receive characteristic's value every time Deploii
+     * writes to it. Same as DeploiiHandler::setDataCallback() in the Arduino library.
+     * The callback runs in a fiber, never in interrupt context.
      */
-    bool popMessage(uint8_t *dst, uint16_t *len);
-
-    // Messages dropped because the receive queue was full
-    uint32_t droppedMessages() const { return rxDropped; }
+    void setDataCallback(void (*cb)(const uint8_t *data, size_t size)) { dataCallback = cb; }
 
     uint16_t uuid() const { return serviceUUID; }
     bool isReady() const { return ready; }
@@ -98,15 +94,15 @@ class DeploiiService : public MicroBitBLEService
     uint8_t sendBuffer[DEPLOII_BLE_BUFFER_MAX_SIZE];
     uint8_t receiveBuffer[DEPLOII_BLE_BUFFER_MAX_SIZE];
 
-    // Received messages waiting for TypeScript (filled from the BLE event handler)
-    uint8_t rxQueue[DEPLOII_RX_QUEUE_SIZE][DEPLOII_BLE_BUFFER_MAX_SIZE];
-    uint16_t rxLength[DEPLOII_RX_QUEUE_SIZE];
-    uint8_t rxHead;
-    uint8_t rxCount;
-    uint32_t rxDropped;
+    // Receive path, mirrors the Arduino handler:
+    //   write (interrupt) -> characteristicWritten() -> event
+    //   -> receiveCharacteristicWrittenCallback() (fiber) -> dataCallback(value, length)
+    void (*dataCallback)(const uint8_t *data, size_t size);
+    volatile bool writePending; // an event is already on its way for the latest write
 
-    void queueMessage(const uint8_t *data, uint16_t len);
-    void onExecuteWrite(uint16_t connHandle);
+    void characteristicWritten();
+    void receiveCharacteristicWrittenCallback(MicroBitEvent);
+    void onExecuteWrite();
 
     uint16_t serviceUUID;
     bool serviceAdded;

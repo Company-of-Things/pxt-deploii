@@ -26,7 +26,7 @@ bluetooth.onBluetoothDisconnected(function () {
     basic.showIcon(IconNames.Yes)
 })
 
-deploii.onReceive(function (moduleId, data) {
+deploii.receive(function (moduleId, data) {
     // Also print to the USB serial port, view with `make monitor`
     serial.writeLine("received from " + moduleId + ": " + data)
     basic.showString("" + data)

@@ -31,11 +31,11 @@ In VS Code, `Ctrl+Shift+B` runs `make build`; C++ IntelliSense works after the f
 | File | Purpose |
 |------|---------|
 | `pxt.json` | Extension manifest. Enables Bluetooth with "no pairing required", disables the micro:bit V1 build |
-| `main.ts` | Blocks and TypeScript API (`connect`, `send`, `onReceive`), MessagePack encoding, simulator stubs |
-| `deploii.cpp` | C++ shims: `connect`, `sendRaw`, `onDataReceived`, `receiveMessage` |
-| `deploii_service.h/.cpp` | `DeploiiService`, the GATT service (CODAL `MicroBitBLEService`): advertising, packet sending, receive queue, BLE long writes |
-| `deploii_decode.h/.cpp` | Decodes received MessagePack into TypeScript values, using CMP |
-| `cmp.c`, `cmp.h` | [CMP](https://github.com/camgunz/cmp) MessagePack library (MIT, vendored unchanged) |
+| `main.ts` | Blocks and TypeScript API (`connect`, `send`, `receive`), simulator stubs |
+| `deploii.cpp` | C++ shims: `connect`, `send`, `sendRaw`, `receive`, plus `decodeDataCallback` |
+| `deploii_service.h/.cpp` | `DeploiiService`, the GATT service (CODAL `MicroBitBLEService`): advertising, packet sending, receive callback, BLE long writes |
+| `deploii_msgpack.h/.cpp` | MessagePack, using CMP: encodes values to send, decodes received messages into TypeScript values |
+| `cmp.c`, `cmp.h` | [CMP](https://github.com/camgunz/cmp) MessagePack library (MIT, vendored unchanged, version 20). To update, replace both files with the ones from a newer release |
 | `deploii_hash.h/.cpp` | `deploii_hash()`, **to implement** |
 | `deploii_config.h` | UUIDs, sizes, error codes, debug switch |
 | `test.ts` | Test program, only built when building the extension itself |
@@ -78,43 +78,54 @@ For the raw nRF error code, set `DEPLOII_DEBUG` to `1` in `deploii_config.h` and
 ## Sending
 
 `deploii.send(id, value)` sends any value to a datastream, like the Arduino library's templated
-`send()`. `main.ts` encodes it as MessagePack, the same map with one entry the Arduino sends:
+`send()`. `deploii_msgpack.cpp` encodes it as MessagePack with CMP, the same map with one entry the Arduino sends:
 `{ "<datastream id>": value }`.
 
 | TypeScript value | MessagePack |
 |------------------|-------------|
-| whole number (int32 range) | fixint / int 32 |
+| whole number (int32 range) | smallest int that fits |
 | other number | float 32 (like an Arduino `float`) |
 | text | str |
 | true / false | bool |
 | null / undefined | nil |
-| list (can be nested) | array |
+| Buffer | bin |
+| list (nested up to 8 levels, `DEPLOII_ENCODE_MAX_DEPTH`) | array |
 | anything else | its text form, as str |
 
-`sendRaw()` (C++) then splits the bytes into packets in the Arduino format (first byte = packets
+`DeploiiService::send()` then splits the bytes into packets in the Arduino format (first byte = packets
 remaining after this one). `send` returns `0` or `-9` (not connected/subscribed yet), `-10` (more than
-256 packets) or `-11` (sending failed).
+256 packets), `-11` (sending failed) or `-12` (lists nested too deep).
+
+`sendRaw(buffer)` (hidden from blocks) sends bytes you have already encoded yourself.
 
 ## Receiving
 
-`deploii.onReceive((moduleId, data) => ...)` works like the Arduino library's `receive(cb)`: the handler
-runs for every message of type `"module_data"`, with its module ID and data.
+`deploii.receive((moduleId, data) => ...)` works like the Arduino library's `receive(cb)`: the handler
+runs for every message of type `"module_data"`, with its module ID and data. The code has the same layers
+as the Arduino library:
 
-1. Deploii writes one MessagePack message to the receive characteristic, with no header byte, as on the
-   Arduino. Writes longer than 20 bytes arrive as BLE long writes (prepared writes). `DeploiiService`
-   handles these by giving the SoftDevice a buffer for them (`BLE_EVT_USER_MEM_REQUEST`).
-2. Each complete message goes into a queue (`DEPLOII_RX_QUEUE_SIZE`, default 4), and an event is raised.
-3. For each event, TypeScript calls `receiveMessage()`. C++ decodes the oldest message with CMP into
-   `[moduleId, data, cardId, type, protocol]` (`deploii.MessageField`).
-4. `onReceive` passes messages with `type == "module_data"` to your handler.
+| Arduino library | micro:bit |
+|---|---|
+| `Deploii::receive(cb)` stores `_receiveCallback`, calls `_handler->setDataCallback(_decodeDataCallback)` | `deploii::receive(cb)` in `deploii.cpp` stores `receiveCallback`, calls `service->setDataCallback(decodeDataCallback)` |
+| Handler: `BLEWritten` event → `_dataCallback(characteristic.value(), valueLength())` | `DeploiiService`: write → `receiveCharacteristicWrittenCallback()` → `dataCallback(value, length)` |
+| `_decodeDataCallback()`: unpack `msgStruct`, drop if `type != "module_data"`, call `_receiveCallback(moduleId, data)` | `decodeDataCallback()`: `deploii_decode_message()`, drop if `type != "module_data"`, call the handler with `(moduleId, data)` |
 
-Fields are matched by key name (`moduleId`, `data`, `cardId`, `type`, `protocol`). A key with another
-name falls back to its position, which is how the Arduino library decodes (it ignores key names).
-`data` can be any type: text, number, boolean, `null`, a list, or a Buffer. A nested map becomes a list
-`[key, value, key, value, ...]`.
+Differences, all due to the platform:
 
-To see every message, including ones that aren't `module_data`, use the advanced
-`deploii.onDataReceived(() => { const msg = deploii.receiveMessage() ... })`.
+- **Interrupt → fiber.** CODAL delivers BLE writes in interrupt context, where no memory can be allocated
+  and no TypeScript can run. The write only raises a message bus event (`DEPLOII_ID`,
+  `DEPLOII_EVT_DATA_RECEIVED`), and the rest runs in a fiber. ArduinoBLE gets the same effect by handling
+  writes inside `BLE.poll()`, called from `loop()`.
+- **Latest value wins.** As on the Arduino, the callback reads the characteristic's current value. If
+  Deploii writes twice before the callback runs, only the latest message is delivered.
+- **Long writes.** Writes longer than 20 bytes arrive as BLE long writes (ATT Prepare Write / Execute
+  Write). ArduinoBLE handles these internally. The nRF52 SoftDevice needs the application to lend it
+  memory for them (`BLE_EVT_USER_MEM_REQUEST`), which CODAL doesn't do, so `DeploiiService` does it.
+- **Any data type.** The Arduino decodes every field as a string. Here `data` can be text, a number, a
+  boolean, `null`, a list or a Buffer; a nested map becomes a list `[key, value, key, value, ...]`.
+
+Fields are taken by position, like the Arduino `msgStruct`: the first key/value pair is `moduleId`, then
+`data`, `cardId`, `type`, `protocol`. Key names aren't checked.
 
 ## Things to know
 
@@ -126,8 +137,7 @@ To see every message, including ones that aren't `module_data`, use the advanced
   128-byte packets. Writes *to* the micro:bit don't need a bigger MTU: longer writes are handled as
   BLE long writes. Raising the MTU would mean overriding `NRF_SDH_BLE_GATT_MAX_MTU_SIZE` (for example in
   `pxt.json` → `yotta.config`) and making sure the SoftDevice still fits in RAM.
-- **Received messages are at most 128 bytes** (`DEPLOII_BLE_BUFFER_MAX_SIZE`), as on the Arduino. If
-  messages arrive faster than the handler runs, up to 4 are queued and the rest are dropped.
+- **Received messages are at most 128 bytes** (`DEPLOII_BLE_BUFFER_MAX_SIZE`), as on the Arduino.
 - **Bluetooth and radio can't be used together.** Bluetooth replaces the `radio` extension. MakeCode
   offers to remove radio when you add this extension.
 - **No pairing.** `pxt.json` sets `open: 1`, so Deploii (Web Bluetooth) can connect without pairing,

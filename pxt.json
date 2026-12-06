@@ -20,8 +20,8 @@
         "deploii_service.cpp",
         "cmp.h",
         "cmp.c",
-        "deploii_decode.h",
-        "deploii_decode.cpp",
+        "deploii_msgpack.h",
+        "deploii_msgpack.cpp",
         "deploii.cpp"
     ],
     "testFiles": [
