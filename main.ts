@@ -21,9 +21,14 @@ namespace deploii {
     //% blockId=deploii_connect
     //% block="connect to Deploii with board ID $boardID"
     //% boardID.defl="board-id"
-    //% shim=deploii::connect
     //% weight=100
-    export function connect(boardID: string): number {
+    export function connect(boardID: string): void {
+        connect_dbg(boardID);
+    }
+
+    //% blockHidden=1
+    //% shim=deploii::connect
+    export function connect_dbg(boardID: string): number{
         // Simulator only: the simulator has no Bluetooth, so pretend it worked.
         // On hardware the C++ implementation in deploii.cpp runs instead.
         return 0;
@@ -42,9 +47,14 @@ namespace deploii {
     //% block="send to Deploii datastream $id value $value"
     //% id.defl="datastream-id"
     //% value.shadow=math_number
-    //% shim=deploii::send
     //% weight=90
-    export function send(id: string, value: any): number {
+    export function send(id: string, value: any): void {
+        send_dbg(id, value);
+    }
+
+    //% blockHidden=1
+    //% shim=deploii::send
+    export function send_dbg(id: string, value: any): number {
         // Simulator only: nothing is sent.
         // On hardware deploii.cpp encodes the value as MessagePack and sends it.
         return 0;
